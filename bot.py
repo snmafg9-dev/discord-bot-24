@@ -1,445 +1,350 @@
 import asyncio
-import json
+import io
 import os
-from threading import Thread
 import discord
-from discord import app_commands
 from discord.ext import commands
-from flask import Flask
+from dotenv import load_dotenv
 
-# ==========================================
-# Configuration
-# ==========================================
-# Set BOT_TOKENS="tok1,tok2,tok3" in Render for multiple bots (rooms 1, 2, 3...)
-# or keep a single TOKEN environment variable.
-RAW_TOKENS = os.getenv("BOT_TOKENS") or os.getenv("TOKEN") or ""
-TOKENS = [t.strip() for t in RAW_TOKENS.split(",") if t.strip()]
-PORT = int(os.getenv("PORT", 10000))
-CONFIG_FILE = "bot_config.json"
+load_dotenv()
 
+TOKEN = os.getenv("DISCORD_TOKEN", "")
+PREFIX = os.getenv("PREFIX", "!")
 
-def load_config() -> dict:
-    if os.path.exists(CONFIG_FILE):
-        try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                return {"voice_channels": data.get("voice_channels", {})}
-        except Exception:
-            pass
-    return {"voice_channels": {}}
+intents = discord.Intents.default()
+intents.guilds = True
+intents.messages = True
+intents.message_content = True
+intents.voice_states = True
+intents.emojis_and_stickers = True
+
+bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
+
+locked_voice_channels: dict[int, int] = {}
+active_clones: set[int] = set()
 
 
-def save_config(data: dict) -> None:
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+async def connect_and_lock_voice(guild: discord.Guild, channel: discord.VoiceChannel) -> None:
+    locked_voice_channels[guild.id] = channel.id
+    vc = guild.voice_client
 
-
-config_data = load_config()
-
-# ==========================================
-# Keep-Alive Web Server (Render + UptimeRobot)
-# ==========================================
-app = Flask(__name__)
-
-
-@app.route("/")
-def home():
-    return "Bot is online and running 24/7.", 200
-
-
-def run_web():
-    app.run(host="0.0.0.0", port=PORT)
-
-
-def keep_alive():
-    t = Thread(target=run_web, daemon=True)
-    t.start()
-
-
-# ==========================================
-# Discord Bot Factory
-# ==========================================
-def create_bot() -> commands.Bot:
-    intents = discord.Intents.default()
-    intents.guilds = True
-    intents.members = True
-    intents.presences = True
-    intents.message_content = True
-    intents.voice_states = True
-
-    class CustomBot(commands.Bot):
-        def __init__(self):
-            super().__init__(command_prefix="!", intents=intents)
-
-        async def setup_hook(self):
-            await self.tree.sync()
-
-    bot = CustomBot()
-
-    async def connect_to_voice(
-        guild: discord.Guild, channel: discord.VoiceChannel
-    ) -> bool:
+    try:
+        if vc and vc.is_connected():
+            if vc.channel and vc.channel.id != channel.id:
+                await vc.move_to(channel)
+        else:
+            if vc:
+                await vc.disconnect(force=True)
+            await channel.connect(self_deaf=True, self_mute=False, reconnect=True)
+    except Exception:
+        await asyncio.sleep(1)
         try:
             current_vc = guild.voice_client
-            if isinstance(current_vc, discord.VoiceClient) and current_vc.is_connected():
-                if current_vc.channel and current_vc.channel.id == channel.id:
-                    return True
-                await current_vc.move_to(channel)
-                return True
-            await channel.connect(reconnect=True)
-            return True
-        except Exception as e:
-            print(f"[{bot.user}] Failed to connect to VC {channel.id}: {e}")
-            return False
+            if current_vc:
+                await current_vc.disconnect(force=True)
+            await channel.connect(self_deaf=True, self_mute=False, reconnect=True)
+        except Exception:
+            pass
 
-    @bot.event
-    async def on_ready():
-        assert bot.user is not None
-        print(f"Logged in as {bot.user} (ID: {bot.user.id})")
-        await bot.change_presence(
-            activity=discord.Activity(
-                type=discord.ActivityType.listening,
-                name="24/7 Voice & /copy",
-            )
+
+@bot.event
+async def on_voice_state_update(
+    member: discord.Member,
+    before: discord.VoiceState,
+    after: discord.VoiceState,
+) -> None:
+    if not bot.user or member.id != bot.user.id:
+        return
+
+    guild = member.guild
+    target_channel_id = locked_voice_channels.get(guild.id)
+    if not target_channel_id:
+        return
+
+    current_channel_id = after.channel.id if after.channel else None
+    if current_channel_id != target_channel_id:
+        target_channel = guild.get_channel(target_channel_id)
+        if isinstance(target_channel, discord.VoiceChannel):
+            await asyncio.sleep(0.4)
+            await connect_and_lock_voice(guild, target_channel)
+
+
+@bot.command(name="voice", aliases=["vc"])
+async def voice_cmd(ctx: commands.Context, channel_id: int | None = None) -> None:
+    if not ctx.guild or not isinstance(ctx.author, discord.Member):
+        return
+    if not ctx.author.guild_permissions.administrator:
+        await ctx.reply("Only **Administrator** members can use this command.")
+        return
+
+    target_channel = None
+    if channel_id:
+        ch = ctx.guild.get_channel(channel_id)
+        if isinstance(ch, discord.VoiceChannel):
+            target_channel = ch
+    elif ctx.author.voice and isinstance(ctx.author.voice.channel, discord.VoiceChannel):
+        target_channel = ctx.author.voice.channel
+
+    if not target_channel:
+        await ctx.reply("Join a voice channel first or provide a valid voice channel ID.")
+        return
+
+    await connect_and_lock_voice(ctx.guild, target_channel)
+    await ctx.reply(
+        f"Joined **{target_channel.name}** and locked voice state. The bot will stay and rejoin if moved or disconnected."
+    )
+
+
+@bot.command(name="unvoice")
+async def unvoice_cmd(ctx: commands.Context) -> None:
+    if not ctx.guild or not isinstance(ctx.author, discord.Member):
+        return
+    if not ctx.author.guild_permissions.administrator:
+        await ctx.reply("Only **Administrator** members can use this command.")
+        return
+
+    locked_voice_channels.pop(ctx.guild.id, None)
+    if ctx.guild.voice_client:
+        await ctx.guild.voice_client.disconnect(force=True)
+    await ctx.reply("Unlocked and disconnected from the voice channel.")
+
+
+@bot.command(name="copy")
+async def copy_cmd(ctx: commands.Context) -> None:
+    if not ctx.guild or not isinstance(ctx.author, discord.Member):
+        return
+    if not ctx.author.guild_permissions.administrator:
+        await ctx.reply("You need **Administrator** permission to run this command.")
+        return
+
+    target_guild = ctx.guild
+    command_channel_id = ctx.channel.id
+
+    if target_guild.id in active_clones:
+        await ctx.reply("A cloning process is already running in this server.")
+        return
+
+    await ctx.send("Write the ID of the second server")
+
+    def check(m: discord.Message) -> bool:
+        return m.author.id == ctx.author.id and m.channel.id == command_channel_id
+
+    try:
+        reply_msg = await bot.wait_for("message", check=check, timeout=60.0)
+    except asyncio.TimeoutError:
+        await ctx.send("[TIMEOUT] No server ID received within 60 seconds. Cancelled.")
+        return
+
+    raw_id = reply_msg.content.strip()
+    if not raw_id.isdigit():
+        await ctx.send(f"[ERROR] Invalid server ID: `{raw_id}`.")
+        return
+
+    source_guild_id = int(raw_id)
+    source_guild = bot.get_guild(source_guild_id)
+
+    if not source_guild:
+        await ctx.send(
+            f"[ERROR] Source server with ID `{source_guild_id}` was not found or the bot is not in it."
         )
+        return
 
-        bot_key = str(bot.user.id)
-        guild_map = config_data.get("voice_channels", {}).get(bot_key, {})
-        for guild_id_str, vc_id in list(guild_map.items()):
-            if not vc_id:
-                continue
-            guild = bot.get_guild(int(guild_id_str))
-            if not guild:
-                continue
-            vc = guild.get_channel(int(vc_id))
-            if isinstance(vc, discord.VoiceChannel):
-                await connect_to_voice(guild, vc)
+    if source_guild.id == target_guild.id:
+        await ctx.send("[ERROR] Source server and target server cannot be the same.")
+        return
 
-    @bot.event
-    async def on_voice_state_update(
-        member: discord.Member,
-        before: discord.VoiceState,
-        after: discord.VoiceState,
-    ):
-        # If kicked/disconnected from the tracked 24/7 voice room, rejoin automatically
-        # without removing the room from persistent 24/7 config.
-        if bot.user is None or member.id != bot.user.id:
-            return
+    active_clones.add(target_guild.id)
 
-        bot_key = str(bot.user.id)
-        target_vc_id = (
-            config_data.get("voice_channels", {})
-            .get(bot_key, {})
-            .get(str(member.guild.id))
-        )
-        if not target_vc_id:
-            return
+    logs: list[str] = ["[LOG] Starting server clone process..."]
+    log_msg = await ctx.send(f"```\n{logs[0]}\n```")
 
-        if before.channel is not None and after.channel is None:
-            if before.channel.id == int(target_vc_id):
-                await asyncio.sleep(1)
-                vc = member.guild.get_channel(int(target_vc_id))
-                if isinstance(vc, discord.VoiceChannel):
-                    await connect_to_voice(member.guild, vc)
-
-    # ==========================================
-    # Command 1: /play
-    # ==========================================
-    @bot.tree.command(
-        name="play",
-        description="Lock this bot 24/7 in a voice channel (auto-rejoins if kicked).",
-    )
-    @app_commands.describe(
-        voice_channel="Select a voice channel (optional)",
-        channel_id="Or paste a Voice Channel ID directly",
-    )
-    async def play(
-        interaction: discord.Interaction,
-        voice_channel: discord.VoiceChannel | None = None,
-        channel_id: str | None = None,
-    ):
-        assert bot.user is not None
-        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
-            await interaction.response.send_message(
-                "This command can only be used inside a server.", ephemeral=True
-            )
-            return
-
-        target_vc: discord.VoiceChannel | None = voice_channel
-
-        if target_vc is None and channel_id:
-            cleaned = channel_id.strip()
-            if cleaned.isdigit():
-                ch = interaction.guild.get_channel(int(cleaned))
-                if isinstance(ch, discord.VoiceChannel):
-                    target_vc = ch
-                else:
-                    await interaction.response.send_message(
-                        "Provided ID is not a valid voice channel in this server.",
-                        ephemeral=True,
-                    )
-                    return
-            else:
-                await interaction.response.send_message(
-                    "Please enter a numeric Voice Channel ID.", ephemeral=True
-                )
-                return
-
-        if target_vc is None:
-            if interaction.user.voice and isinstance(
-                interaction.user.voice.channel, discord.VoiceChannel
-            ):
-                target_vc = interaction.user.voice.channel
-            else:
-                await interaction.response.send_message(
-                    "Join a voice channel, pick one, or provide a Voice Channel ID.",
-                    ephemeral=True,
-                )
-                return
-
-        await interaction.response.defer(ephemeral=True)
-
-        connected = await connect_to_voice(interaction.guild, target_vc)
-        if not connected:
-            await interaction.followup.send(
-                f"Failed to connect to {target_vc.mention}. Check permissions and PyNaCl.",
-                ephemeral=True,
-            )
-            return
-
-        bot_key = str(bot.user.id)
-        config_data.setdefault("voice_channels", {}).setdefault(bot_key, {})[
-            str(interaction.guild.id)
-        ] = target_vc.id
-        save_config(config_data)
-
-        await interaction.followup.send(
-            f"**{bot.user.name}** is locked 24/7 in {target_vc.mention}.",
-            ephemeral=True,
-        )
-
-    # ==========================================
-    # Command 2: /copy
-    # ==========================================
-    @bot.tree.command(
-        name="copy",
-        description="Copy roles, categories, and channels from a source server into this server.",
-    )
-    @app_commands.describe(
-        source_server_id="ID of the source server to copy from",
-        mode="What to copy: all, roles_only, or channels_only",
-        skip_duplicates="Skip roles/channels/categories that already exist by name",
-        exclude_channels="Optional comma-separated channel/category IDs to skip",
-    )
-    @app_commands.choices(
-        mode=[
-            app_commands.Choice(name="All (Roles + Categories + Channels)", value="all"),
-            app_commands.Choice(name="Roles Only", value="roles_only"),
-            app_commands.Choice(name="Categories & Channels Only", value="channels_only"),
-        ]
-    )
-    @app_commands.default_permissions(administrator=True)
-    async def copy(
-        interaction: discord.Interaction,
-        source_server_id: str,
-        mode: app_commands.Choice[str] | None = None,
-        skip_duplicates: bool = True,
-        exclude_channels: str | None = None,
-    ):
-        if interaction.guild is None:
-            await interaction.response.send_message(
-                "Run /copy inside the target server.", ephemeral=True
-            )
-            return
-
+    async def push_log(line: str) -> None:
+        logs.append(line)
+        recent = "\n".join(logs[-18:])
         try:
-            source_id = int(source_server_id.strip())
-        except ValueError:
-            await interaction.response.send_message(
-                "Invalid source_server_id. Provide a numeric Discord Server ID.",
-                ephemeral=True,
-            )
-            return
+            await log_msg.edit(content=f"```\n{recent}\n```")
+        except Exception:
+            pass
 
-        source_guild = bot.get_guild(source_id)
-        if source_guild is None:
-            await interaction.response.send_message(
-                "Source server not found. Make sure the bot is in both servers.",
-                ephemeral=True,
-            )
-            return
+    try:
+        icon_bytes = await source_guild.icon.read() if source_guild.icon else None
+        await target_guild.edit(name=source_guild.name, icon=icon_bytes)
+        await push_log(f'[SERVER] Updated name to "{source_guild.name}" and synced icon.')
+        await asyncio.sleep(0.3)
 
-        if source_guild.id == interaction.guild.id:
-            await interaction.response.send_message(
-                "Source and target servers must be different.", ephemeral=True
-            )
-            return
-
-        excluded_ids: set[int] = set()
-        if exclude_channels:
-            for part in exclude_channels.split(","):
-                part = part.strip()
-                if part.isdigit():
-                    excluded_ids.add(int(part))
-
-        selected_mode = mode.value if mode else "all"
-        target_guild = interaction.guild
-
-        await interaction.response.defer(ephemeral=False)
-        status_msg = await interaction.followup.send(
-            f"Starting copy from **{source_guild.name}** (`mode: {selected_mode}`)..."
-        )
-
-        stats = {
-            "roles_created": 0,
-            "roles_skipped": 0,
-            "categories_created": 0,
-            "channels_created": 0,
-            "channels_skipped": 0,
-            "errors": 0,
-        }
+        deleted_count = 0
+        for ch in list(target_guild.channels):
+            if ch.id == command_channel_id:
+                continue
+            try:
+                await ch.delete(reason="Cloning server - removing old channels")
+                deleted_count += 1
+                await asyncio.sleep(0.25)
+            except Exception as exc:
+                await push_log(f"[WARN] Failed to delete #{ch.name}: {exc}")
+        await push_log(f"[CLEANUP] Deleted {deleted_count} channels (kept command channel).")
 
         role_map: dict[int, discord.Role] = {}
-        category_map: dict[int, discord.CategoryChannel] = {}
+        source_roles = sorted(
+            [r for r in source_guild.roles if not r.is_default() and not r.managed],
+            key=lambda r: r.position,
+        )
 
-        if selected_mode in ("all", "roles_only"):
-            existing_role_names = {r.name: r for r in target_guild.roles}
-            roles_to_copy = [
-                r
-                for r in reversed(source_guild.roles)
-                if not r.is_default() and not r.managed
-            ]
+        for role in source_roles:
+            try:
+                created_role = await target_guild.create_role(
+                    name=role.name,
+                    permissions=role.permissions,
+                    color=role.color,
+                    hoist=role.hoist,
+                    mentionable=role.mentionable,
+                    reason=f"Cloned from {source_guild.name}",
+                )
+                role_map[role.id] = created_role
+                await asyncio.sleep(0.3)
+            except Exception as exc:
+                await push_log(f'[WARN] Failed to clone role "{role.name}": {exc}')
 
-            for role in roles_to_copy:
-                if skip_duplicates and role.name in existing_role_names:
-                    role_map[role.id] = existing_role_names[role.name]
-                    stats["roles_skipped"] += 1
-                    continue
-
+        for src_id, tgt_role in role_map.items():
+            src_role = source_guild.get_role(src_id)
+            if src_role and tgt_role.position != src_role.position:
                 try:
-                    created_role = await target_guild.create_role(
-                        name=role.name,
-                        permissions=role.permissions,
-                        colour=role.colour,
-                        hoist=role.hoist,
-                        mentionable=role.mentionable,
-                        reason=f"Copied from {source_guild.name} ({source_guild.id})",
-                    )
-                    role_map[role.id] = created_role
-                    stats["roles_created"] += 1
-                except Exception as e:
-                    print(f"Role error ({role.name}): {e}")
-                    stats["errors"] += 1
+                    await tgt_role.edit(position=src_role.position)
+                    await asyncio.sleep(0.15)
+                except Exception:
+                    pass
+        await push_log(f"[ROLES] Cloned {len(role_map)} roles.")
 
-        def build_overwrites(
-            source_channel: discord.abc.GuildChannel,
-        ) -> dict[discord.Role | discord.Member, discord.PermissionOverwrite]:
-            overwrites: dict[discord.Role | discord.Member, discord.PermissionOverwrite] = {}
-            for target_obj, overwrite in source_channel.overwrites.items():
-                if isinstance(target_obj, discord.Role):
-                    if target_obj.is_default():
-                        overwrites[target_guild.default_role] = overwrite
-                    elif target_obj.id in role_map:
-                        overwrites[role_map[target_obj.id]] = overwrite
+        def map_overwrites(channel: discord.abc.GuildChannel) -> dict[discord.Role, discord.PermissionOverwrite]:
+            overwrites: dict[discord.Role, discord.PermissionOverwrite] = {}
+            for target, ow in channel.overwrites.items():
+                if isinstance(target, discord.Role):
+                    if target.is_default():
+                        overwrites[target_guild.default_role] = ow
+                    elif target.id in role_map:
+                        overwrites[role_map[target.id]] = ow
             return overwrites
 
-        if selected_mode in ("all", "channels_only"):
-            existing_categories = {c.name: c for c in target_guild.categories}
-            existing_text = {c.name: c for c in target_guild.text_channels}
-            existing_voice = {c.name: c for c in target_guild.voice_channels}
+        category_map: dict[int, discord.CategoryChannel] = {}
+        categories = sorted(source_guild.categories, key=lambda c: c.position)
 
-            for category in source_guild.categories:
-                if category.id in excluded_ids:
-                    stats["channels_skipped"] += 1
-                    continue
-
-                if skip_duplicates and category.name in existing_categories:
-                    category_map[category.id] = existing_categories[category.name]
-                    stats["channels_skipped"] += 1
-                else:
-                    try:
-                        created_cat = await target_guild.create_category(
-                            name=category.name,
-                            overwrites=build_overwrites(category),
-                            reason=f"Copied from {source_guild.name} ({source_guild.id})",
-                        )
-                        category_map[category.id] = created_cat
-                        stats["categories_created"] += 1
-                    except Exception as e:
-                        print(f"Category error ({category.name}): {e}")
-                        stats["errors"] += 1
-
-            for channel in source_guild.channels:
-                if isinstance(channel, discord.CategoryChannel):
-                    continue
-                if channel.id in excluded_ids:
-                    stats["channels_skipped"] += 1
-                    continue
-
-                parent_cat = (
-                    category_map.get(channel.category_id)
-                    if channel.category_id
-                    else None
+        for cat in categories:
+            try:
+                created_cat = await target_guild.create_category(
+                    name=cat.name,
+                    overwrites=map_overwrites(cat),
+                    position=cat.position,
+                    reason=f"Cloned category from {source_guild.name}",
                 )
-                overwrites = build_overwrites(channel)
+                category_map[cat.id] = created_cat
+                await asyncio.sleep(0.3)
+            except Exception as exc:
+                await push_log(f'[WARN] Failed to clone category "{cat.name}": {exc}')
+        await push_log(f"[CATEGORIES] Cloned {len(category_map)} categories.")
 
-                try:
-                    if isinstance(channel, discord.TextChannel):
-                        if skip_duplicates and channel.name in existing_text:
-                            stats["channels_skipped"] += 1
-                            continue
-                        await target_guild.create_text_channel(
-                            name=channel.name,
-                            category=parent_cat,
-                            topic=channel.topic,
-                            slowmode_delay=channel.slowmode_delay,
-                            nsfw=channel.nsfw,
-                            overwrites=overwrites,
-                            reason=f"Copied from {source_guild.name} ({source_guild.id})",
-                        )
-                        stats["channels_created"] += 1
-
-                    elif isinstance(channel, discord.VoiceChannel):
-                        if skip_duplicates and channel.name in existing_voice:
-                            stats["channels_skipped"] += 1
-                            continue
-                        bitrate = min(channel.bitrate, target_guild.bitrate_limit)
-                        await target_guild.create_voice_channel(
-                            name=channel.name,
-                            category=parent_cat,
-                            bitrate=bitrate,
-                            user_limit=channel.user_limit,
-                            overwrites=overwrites,
-                            reason=f"Copied from {source_guild.name} ({source_guild.id})",
-                        )
-                        stats["channels_created"] += 1
-
-                except Exception as e:
-                    print(f"Channel error ({channel.name}): {e}")
-                    stats["errors"] += 1
-
-        summary = (
-            f"**Copy Completed** (`{source_guild.name}` -> `{target_guild.name}`)\n"
-            f"• Roles created: **{stats['roles_created']}** | Skipped: **{stats['roles_skipped']}**\n"
-            f"• Categories created: **{stats['categories_created']}**\n"
-            f"• Channels created: **{stats['channels_created']}** | Skipped: **{stats['channels_skipped']}**\n"
-            f"• Errors: **{stats['errors']}**"
+        cloned_channels_count = 0
+        non_cat_channels = sorted(
+            [c for c in source_guild.channels if not isinstance(c, discord.CategoryChannel)],
+            key=lambda c: c.position,
         )
-        await status_msg.edit(content=summary)
 
-    return bot
+        for ch in non_cat_channels:
+            if ch.id == command_channel_id:
+                continue
+
+            parent = category_map.get(ch.category.id) if ch.category else None
+            overwrites = map_overwrites(ch)
+
+            try:
+                if isinstance(ch, discord.TextChannel):
+                    await target_guild.create_text_channel(
+                        name=ch.name,
+                        category=parent,
+                        overwrites=overwrites,
+                        topic=ch.topic,
+                        slowmode_delay=ch.slowmode_delay,
+                        nsfw=ch.nsfw,
+                        position=ch.position,
+                        reason=f"Cloned from {source_guild.name}",
+                    )
+                    cloned_channels_count += 1
+                elif isinstance(ch, discord.VoiceChannel):
+                    safe_bitrate = min(ch.bitrate, target_guild.bitrate_limit)
+                    await target_guild.create_voice_channel(
+                        name=ch.name,
+                        category=parent,
+                        overwrites=overwrites,
+                        bitrate=safe_bitrate,
+                        user_limit=ch.user_limit,
+                        position=ch.position,
+                        reason=f"Cloned from {source_guild.name}",
+                    )
+                    cloned_channels_count += 1
+                elif isinstance(ch, discord.ForumChannel):
+                    await target_guild.create_forum(
+                        name=ch.name,
+                        category=parent,
+                        overwrites=overwrites,
+                        topic=ch.topic,
+                        slowmode_delay=ch.slowmode_delay,
+                        nsfw=ch.nsfw,
+                        position=ch.position,
+                        reason=f"Cloned from {source_guild.name}",
+                    )
+                    cloned_channels_count += 1
+
+                await asyncio.sleep(0.3)
+            except Exception as exc:
+                await push_log(f'[WARN] Failed to clone channel "{ch.name}": {exc}')
+
+        await push_log(f"[CHANNELS] Cloned {cloned_channels_count} channels.")
+
+        cloned_emojis = 0
+        for emoji in source_guild.emojis:
+            try:
+                img_bytes = await emoji.read()
+                await target_guild.create_custom_emoji(
+                    name=emoji.name,
+                    image=img_bytes,
+                    reason=f"Cloned from {source_guild.name}",
+                )
+                cloned_emojis += 1
+                await asyncio.sleep(0.35)
+            except Exception:
+                pass
+        await push_log(f"[EMOJIS] Cloned {cloned_emojis} emojis.")
+
+        cloned_stickers = 0
+        for sticker in source_guild.stickers:
+            try:
+                sticker_bytes = await sticker.read()
+                file_obj = discord.File(fp=io.BytesIO(sticker_bytes), filename=f"{sticker.name}.png")
+                await target_guild.create_sticker(
+                    name=sticker.name,
+                    description=sticker.description or sticker.name,
+                    emoji=sticker.emoji or "😀",
+                    file=file_obj,
+                    reason=f"Cloned from {source_guild.name}",
+                )
+                cloned_stickers += 1
+                await asyncio.sleep(0.35)
+            except Exception:
+                pass
+        await push_log(f"[STICKERS] Cloned {cloned_stickers} stickers.")
+
+        await push_log("[DONE] Server cloning completed.")
+    except Exception as exc:
+        await push_log(f"[FATAL ERROR] {exc}")
+    finally:
+        active_clones.discard(target_guild.id)
 
 
-async def run_all_bots() -> None:
-    bots = [create_bot() for _ in TOKENS]
-    await asyncio.gather(*(b.start(tok) for b, tok in zip(bots, TOKENS)))
+@bot.event
+async def on_ready() -> None:
+    if bot.user:
+        print(f"[READY] Logged in as {bot.user} ({bot.user.id})")
 
 
-# ==========================================
-# Run Bots + Web Server
-# ==========================================
 if __name__ == "__main__":
-    if not TOKENS:
-        raise RuntimeError("Missing TOKEN or BOT_TOKENS environment variable.")
-    keep_alive()
-    asyncio.run(run_all_bots())
+    if not TOKEN:
+        raise RuntimeError("DISCORD_TOKEN is not set in environment or .env")
+    bot.run(TOKEN)
