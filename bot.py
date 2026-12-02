@@ -13,28 +13,23 @@ TOKEN = os.getenv("TOKEN")
 PORT = int(os.getenv("PORT", 10000))
 CONFIG_FILE = "bot_config.json"
 
-# Optional default allowed channel IDs (integers).
-# Leave empty [] to allow all channels unless configured via /setchannel.
-DEFAULT_ALLOWED_CHANNELS: list[int] = []
-
 
 def load_config() -> dict:
     if os.path.exists(CONFIG_FILE):
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                return {
-                    "allowed_channels": data.get(
-                        "allowed_channels", DEFAULT_ALLOWED_CHANNELS
-                    ),
-                    "voice_channels": data.get("voice_channels", {}),
-                }
+                raw_vc = data.get("voice_channels", {})
+                normalized_vc: dict[str, list[int]] = {}
+                for guild_id, val in raw_vc.items():
+                    if isinstance(val, list):
+                        normalized_vc[str(guild_id)] = [int(x) for x in val]
+                    elif isinstance(val, int):
+                        normalized_vc[str(guild_id)] = [val]
+                return {"voice_channels": normalized_vc}
         except Exception:
             pass
-    return {
-        "allowed_channels": list(DEFAULT_ALLOWED_CHANNELS),
-        "voice_channels": {},
-    }
+    return {"voice_channels": {}}
 
 
 def save_config(data: dict) -> None:
@@ -86,23 +81,20 @@ class CustomBot(commands.Bot):
 bot = CustomBot()
 
 
-def is_channel_allowed(channel_id: int) -> bool:
-    allowed = config_data.get("allowed_channels", [])
-    if not allowed:
+async def connect_to_voice(guild: discord.Guild, channel: discord.VoiceChannel) -> bool:
+    try:
+        current_vc = guild.voice_client
+        if isinstance(current_vc, discord.VoiceClient):
+            if current_vc.is_connected():
+                if current_vc.channel and current_vc.channel.id == channel.id:
+                    return True
+                await current_vc.move_to(channel)
+                return True
+        await channel.connect(reconnect=True)
         return True
-    return channel_id in allowed
-
-
-async def ensure_allowed(interaction: discord.Interaction) -> bool:
-    if interaction.channel_id is None:
-        return True
-    if not is_channel_allowed(interaction.channel_id):
-        await interaction.response.send_message(
-            "This command is restricted to designated channels.",
-            ephemeral=True,
-        )
+    except Exception as e:
+        print(f"Failed to connect to VC {channel.id} in guild {guild.id}: {e}")
         return False
-    return True
 
 
 @bot.event
@@ -111,21 +103,18 @@ async def on_ready():
     await bot.change_presence(
         activity=discord.Activity(
             type=discord.ActivityType.listening,
-            name="24/7 Voice & /copy",
+            name="Multi-Voice 24/7 & /copy",
         )
     )
 
-    # Auto-rejoin saved 24/7 voice channels after restart
-    for guild_id_str, vc_id in list(config_data.get("voice_channels", {}).items()):
+    for guild_id_str, vc_ids in list(config_data.get("voice_channels", {}).items()):
         guild = bot.get_guild(int(guild_id_str))
-        if guild:
+        if not guild:
+            continue
+        for vc_id in vc_ids:
             channel = guild.get_channel(int(vc_id))
             if isinstance(channel, discord.VoiceChannel):
-                try:
-                    if not guild.voice_client:
-                        await channel.connect(reconnect=True)
-                except Exception as e:
-                    print(f"Failed to auto-join VC {vc_id}: {e}")
+                await connect_to_voice(guild, channel)
 
 
 @bot.event
@@ -138,118 +127,59 @@ async def on_voice_state_update(
         return
 
     guild_id_str = str(member.guild.id)
-    target_vc_id = config_data.get("voice_channels", {}).get(guild_id_str)
-    if not target_vc_id:
+    tracked_vcs = config_data.get("voice_channels", {}).get(guild_id_str, [])
+    if not tracked_vcs:
         return
 
-    # Reconnect automatically if disconnected from the assigned 24/7 voice channel
     if before.channel is not None and after.channel is None:
-        target_channel = member.guild.get_channel(int(target_vc_id))
-        if isinstance(target_channel, discord.VoiceChannel):
-            try:
-                await target_channel.connect(reconnect=True)
-            except Exception as e:
-                print(f"Failed to reconnect to VC {target_vc_id}: {e}")
+        if before.channel.id in tracked_vcs:
+            target_channel = member.guild.get_channel(int(before.channel.id))
+            if isinstance(target_channel, discord.VoiceChannel):
+                await connect_to_voice(member.guild, target_channel)
 
 
 # ==========================================
-# Channel Assignment Commands (/setchannel)
-# ==========================================
-@bot.tree.command(
-    name="setchannel",
-    description="Assign, remove, or list channels where this bot is allowed to operate.",
-)
-@app_commands.describe(
-    action="Choose add, remove, clear, or list",
-    channel="Target text channel (required for add/remove)",
-)
-@app_commands.choices(
-    action=[
-        app_commands.Choice(name="add", value="add"),
-        app_commands.Choice(name="remove", value="remove"),
-        app_commands.Choice(name="clear", value="clear"),
-        app_commands.Choice(name="list", value="list"),
-    ]
-)
-@app_commands.default_permissions(administrator=True)
-async def setchannel(
-    interaction: discord.Interaction,
-    action: app_commands.Choice[str],
-    channel: discord.TextChannel | None = None,
-):
-    allowed = config_data.setdefault("allowed_channels", [])
-    choice = action.value
-
-    if choice == "add":
-        if channel is None:
-            await interaction.response.send_message(
-                "Please select a channel to add.", ephemeral=True
-            )
-            return
-        if channel.id not in allowed:
-            allowed.append(channel.id)
-            save_config(config_data)
-        await interaction.response.send_message(
-            f"Added {channel.mention} to allowed bot channels.", ephemeral=True
-        )
-
-    elif choice == "remove":
-        if channel is None:
-            await interaction.response.send_message(
-                "Please select a channel to remove.", ephemeral=True
-            )
-            return
-        if channel.id in allowed:
-            allowed.remove(channel.id)
-            save_config(config_data)
-        await interaction.response.send_message(
-            f"Removed {channel.mention} from allowed bot channels.", ephemeral=True
-        )
-
-    elif choice == "clear":
-        config_data["allowed_channels"] = []
-        save_config(config_data)
-        await interaction.response.send_message(
-            "Cleared channel restrictions. Bot can now respond in all channels.",
-            ephemeral=True,
-        )
-
-    elif choice == "list":
-        if not allowed:
-            await interaction.response.send_message(
-                "No specific channels set (all channels allowed).", ephemeral=True
-            )
-        else:
-            mentions = ", ".join(f"<#{cid}>" for cid in allowed)
-            await interaction.response.send_message(
-                f"Assigned bot channels: {mentions}", ephemeral=True
-            )
-
-
-# ==========================================
-# 24/7 Voice Command (/play)
+# Multi-Voice Commands (/play, /leave, /voices)
 # ==========================================
 @bot.tree.command(
     name="play",
-    description="Keep the bot connected 24/7 in your current or specified voice channel.",
+    description="Join and track a voice channel 24/7 (supports multiple voice channels).",
 )
 @app_commands.describe(
-    voice_channel="Optional target voice channel (defaults to your current voice channel)"
+    voice_channel="Select a voice channel (optional)",
+    channel_id="Or paste a Voice Channel ID directly (great for large servers)",
 )
 async def play(
     interaction: discord.Interaction,
     voice_channel: discord.VoiceChannel | None = None,
+    channel_id: str | None = None,
 ):
-    if not await ensure_allowed(interaction):
-        return
-
     if interaction.guild is None or not isinstance(interaction.user, discord.Member):
         await interaction.response.send_message(
             "This command can only be used inside a server.", ephemeral=True
         )
         return
 
-    target_vc = voice_channel
+    target_vc: discord.VoiceChannel | None = voice_channel
+
+    if target_vc is None and channel_id:
+        cleaned = channel_id.strip()
+        if cleaned.isdigit():
+            ch = interaction.guild.get_channel(int(cleaned))
+            if isinstance(ch, discord.VoiceChannel):
+                target_vc = ch
+            else:
+                await interaction.response.send_message(
+                    "Provided ID is not a valid voice channel in this server.",
+                    ephemeral=True,
+                )
+                return
+        else:
+            await interaction.response.send_message(
+                "Please enter a numeric Voice Channel ID.", ephemeral=True
+            )
+            return
+
     if target_vc is None:
         if interaction.user.voice and isinstance(
             interaction.user.voice.channel, discord.VoiceChannel
@@ -257,32 +187,119 @@ async def play(
             target_vc = interaction.user.voice.channel
         else:
             await interaction.response.send_message(
-                "Join a voice channel first or specify a voice channel.",
+                "Join a voice channel, pick one, or provide a Voice Channel ID.",
                 ephemeral=True,
             )
             return
 
     await interaction.response.defer(ephemeral=True)
 
-    try:
-        vc_client = interaction.guild.voice_client
-        if vc_client and vc_client.is_connected():
-            await vc_client.move_to(target_vc)
-        else:
-            await target_vc.connect(reconnect=True)
-
-        config_data.setdefault("voice_channels", {})[str(interaction.guild.id)] = (
-            target_vc.id
+    connected = await connect_to_voice(interaction.guild, target_vc)
+    if not connected:
+        await interaction.followup.send(
+            f"Failed to connect to {target_vc.mention}. Check bot permissions and PyNaCl.",
+            ephemeral=True,
         )
+        return
+
+    guild_vcs = config_data.setdefault("voice_channels", {}).setdefault(
+        str(interaction.guild.id), []
+    )
+    if target_vc.id not in guild_vcs:
+        guild_vcs.append(target_vc.id)
         save_config(config_data)
 
-        await interaction.followup.send(
-            f"Connected and locked 24/7 in {target_vc.mention}.", ephemeral=True
+    await interaction.followup.send(
+        f"Added and connected {target_vc.mention} to 24/7 voice list (Total tracked in server: **{len(guild_vcs)}**).",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(
+    name="leave",
+    description="Remove a voice channel from 24/7 tracking or clear all tracked voice channels.",
+)
+@app_commands.describe(
+    channel_id="Specific Voice Channel ID to remove (leave empty to remove current VC)",
+    clear_all="Set to True to remove all tracked voice channels in this server",
+)
+@app_commands.default_permissions(administrator=True)
+async def leave(
+    interaction: discord.Interaction,
+    channel_id: str | None = None,
+    clear_all: bool = False,
+):
+    if interaction.guild is None:
+        await interaction.response.send_message(
+            "Run this command inside a server.", ephemeral=True
         )
-    except Exception as e:
-        await interaction.followup.send(
-            f"Failed to join voice channel: {e}", ephemeral=True
+        return
+
+    guild_key = str(interaction.guild.id)
+    guild_vcs = config_data.setdefault("voice_channels", {}).setdefault(guild_key, [])
+
+    if clear_all:
+        guild_vcs.clear()
+        save_config(config_data)
+        if interaction.guild.voice_client and interaction.guild.voice_client.is_connected():
+            await interaction.guild.voice_client.disconnect(force=True)
+        await interaction.response.send_message(
+            "Cleared all 24/7 voice channels in this server.", ephemeral=True
         )
+        return
+
+    target_id: int | None = None
+    if channel_id and channel_id.strip().isdigit():
+        target_id = int(channel_id.strip())
+    elif interaction.guild.voice_client and interaction.guild.voice_client.channel:
+        target_id = interaction.guild.voice_client.channel.id
+
+    if target_id is None:
+        await interaction.response.send_message(
+            "Specify a Voice Channel ID or set clear_all to True.", ephemeral=True
+        )
+        return
+
+    if target_id in guild_vcs:
+        guild_vcs.remove(target_id)
+        save_config(config_data)
+
+    if (
+        interaction.guild.voice_client
+        and interaction.guild.voice_client.channel
+        and interaction.guild.voice_client.channel.id == target_id
+    ):
+        await interaction.guild.voice_client.disconnect(force=True)
+
+    await interaction.response.send_message(
+        f"Removed voice channel `{target_id}` from 24/7 tracking.", ephemeral=True
+    )
+
+
+@bot.tree.command(
+    name="voices",
+    description="Show all voice channels tracked 24/7 in this server.",
+)
+async def voices(interaction: discord.Interaction):
+    if interaction.guild is None:
+        await interaction.response.send_message(
+            "Run this command inside a server.", ephemeral=True
+        )
+        return
+
+    guild_vcs = config_data.get("voice_channels", {}).get(str(interaction.guild.id), [])
+    if not guild_vcs:
+        await interaction.response.send_message(
+            "No voice channels are currently tracked in this server.", ephemeral=True
+        )
+        return
+
+    mentions = ", ".join(f"<#{vc_id}> (`{vc_id}`)" for vc_id in guild_vcs[:30])
+    extra = f"\n...and {len(guild_vcs) - 30} more." if len(guild_vcs) > 30 else ""
+    await interaction.response.send_message(
+        f"**Tracked Voice Channels ({len(guild_vcs)}):**\n{mentions}{extra}",
+        ephemeral=True,
+    )
 
 
 # ==========================================
@@ -313,9 +330,6 @@ async def copy(
     skip_duplicates: bool = True,
     exclude_channels: str | None = None,
 ):
-    if not await ensure_allowed(interaction):
-        return
-
     if interaction.guild is None:
         await interaction.response.send_message(
             "Run /copy inside the target server.", ephemeral=True
@@ -372,7 +386,6 @@ async def copy(
     role_map: dict[int, discord.Role] = {}
     category_map: dict[int, discord.CategoryChannel] = {}
 
-    # 1. Copy Roles
     if selected_mode in ("all", "roles_only"):
         existing_role_names = {r.name: r for r in target_guild.roles}
         roles_to_copy = [
@@ -402,7 +415,6 @@ async def copy(
                 print(f"Role error ({role.name}): {e}")
                 stats["errors"] += 1
 
-    # Helper to map permission overwrites to target guild roles/members
     def build_overwrites(
         source_channel: discord.abc.GuildChannel,
     ) -> dict[discord.Role | discord.Member, discord.PermissionOverwrite]:
@@ -415,7 +427,6 @@ async def copy(
                     overwrites[role_map[target_obj.id]] = overwrite
         return overwrites
 
-    # 2. Copy Categories & Channels
     if selected_mode in ("all", "channels_only"):
         existing_categories = {c.name: c for c in target_guild.categories}
         existing_text = {c.name: c for c in target_guild.text_channels}
@@ -442,7 +453,6 @@ async def copy(
                     print(f"Category error ({category.name}): {e}")
                     stats["errors"] += 1
 
-        # Copy channels in order
         for channel in source_guild.channels:
             if isinstance(channel, discord.CategoryChannel):
                 continue
